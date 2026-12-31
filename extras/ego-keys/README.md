@@ -3,7 +3,7 @@
 A small, unofficial macOS menu bar helper for the ego lite browser. It is not made or supported by the ego lite team.
 
 - **Control+1 to Control+9** goes to that Space, in the order of the Space overview.
-- **Clicking the profile name** in the toolbar shows the list of profiles. The last line opens ego's normal menu. Hold Command, Option or Shift while clicking to skip the list.
+- **Clicking the profile name** in the toolbar shows the list of profiles, last used first. The last line opens ego's normal menu. Hold Command, Option or Shift while clicking to skip the list.
 
 ## Install
 
@@ -14,10 +14,15 @@ Needs macOS 14 or later, Xcode or its command line tools, and ego lite with Engl
 open "$HOME/Applications/Ego Keys.app"
 ```
 
-Then allow **Ego Keys** in System Settings > Privacy & Security > Accessibility.
+Then allow it to control ego lite:
+
+- **macOS 27.3 or later:** System Settings > Privacy & Security > System & App Protection Override. Click +, pick **Ego Keys**, choose **Choose Apps**, add **ego lite** and set it to **Always**. It does not need "Override System Protections".
+- **Earlier versions:** System Settings > Privacy & Security > Accessibility (called Device Control and Data Access in macOS 27.0 to 27.2).
 
 ## How it works
 
-It uses the macOS Accessibility API to press the same buttons you would: it opens the Space overview and picks the card, or picks an item in the Profiles menu. The overview shows briefly during a switch. To do this it sees key presses and clicks, but it only acts on the ones above. It makes no network requests and stores nothing.
+It uses the macOS Accessibility API to press the same buttons you would: it opens the Space overview and picks the card, or picks an item in the Profiles menu. The overview shows briefly during a switch.
 
-Tested with ego lite 0.6.6.28. A later version may change the button names it looks for.
+It does not watch the keyboard or mouse. The shortcuts are registered with macOS while ego is the front app, and a small invisible window over the profile name takes the click. It makes no network requests, and stores only the order in which profiles were last used.
+
+Tested with ego lite 0.6.6.28 on macOS 27.3.1. A later version may change the button names it looks for.

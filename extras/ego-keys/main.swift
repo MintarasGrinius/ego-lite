@@ -1,13 +1,17 @@
 // Ego Keys: a small menu bar helper for the ego lite browser (macOS).
 //   Control+1 … Control+9   go to that Space, in the order of the Space overview
 //   Click the profile name  show the list of profiles instead of the full menu
-// It only uses the macOS Accessibility API. It makes no network requests and stores nothing.
+// It only needs permission to control ego lite, not the whole Mac: the shortcuts are
+// registered with macOS and the click lands on a small invisible window of its own, so
+// it never watches the keyboard or mouse. It makes no network requests. It stores only the order
+// in which profiles were last used.
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import ServiceManagement
 
 let egoID = "com.citrolabs.ego.lite"
-let digitKeys: [Int64: Int] = [18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9]
+let digitKeys = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
 
 // MARK: Accessibility helpers
 
@@ -94,91 +98,216 @@ func profileItems(_ ax: AXUIElement) -> [AXUIElement] {
     return kids(menu)
 }
 
-/// The profile button under the mouse, if the click is on it.
-func profileButton(at p: CGPoint) -> AXUIElement? {
-    // Cheap check first: is the top window here ego's, and is the click in its toolbar?
-    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-    guard let (app, ax) = ego(),
-          let top = list.first(where: { w in
-              guard (w[kCGWindowLayer as String] as? Int) == 0, let b = w[kCGWindowBounds as String] as? NSDictionary,
-                    let r = CGRect(dictionaryRepresentation: b) else { return false }
-              return r.contains(p)
-          }),
-          top[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier,
-          let b = top[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: b),
-          p.y - r.minY < 60 else { return nil }
-    AXUIElementSetMessagingTimeout(ax, 0.3)
-    var hit: AXUIElement?
-    guard AXUIElementCopyElementAtPosition(ax, Float(p.x), Float(p.y), &hit) == .success else { return nil }
-    for _ in 0..<4 {
-        guard let e = hit else { return nil }
-        if classes(e).contains("EgoBrowserAppMenuButton") { return profileItems(ax).isEmpty ? nil : e }
-        hit = element(attr(e, "AXParent"))
+/// Profile names, last used first. Kept in this helper's own settings.
+func recentProfiles() -> [String] { UserDefaults.standard.stringArray(forKey: "recentProfiles") ?? [] }
+func noteUsed(_ name: String) {
+    let old = recentProfiles()
+    guard !name.isEmpty, old.first != name else { return }
+    UserDefaults.standard.set([name] + old.filter { $0 != name }, forKey: "recentProfiles")
+}
+
+/// Whether macOS lets this helper control ego lite. From macOS 27.3 this can be allowed for one app only.
+func allowed(ask: Bool = false) -> Bool {
+    var options: [CFString: Any] = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): ask]
+    if #available(macOS 27.3, *) { options[kAXTrustedCheckOptionTargetBundleIdentifier] = egoID }
+    return AXIsProcessTrustedWithOptions(options as CFDictionary)
+}
+
+/// An invisible window that covers one profile button and takes its clicks.
+final class Cover: NSPanel {
+    var button: AXUIElement?
+    var onClick: ((AXUIElement) -> Void)?
+
+    init() {
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        ignoresMouseEvents = false // Without this, clicks fall through a clear window.
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
+        contentView = CoverView()
     }
-    return nil
+    override var canBecomeKey: Bool { false }
+}
+final class CoverView: NSView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        guard let cover = window as? Cover, let button = cover.button else { return }
+        // A click with a modifier key keeps ego's own menu.
+        if event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty { cover.onClick?(button) } else { press(button) }
+    }
+    override func rightMouseDown(with event: NSEvent) {
+        if let button = (window as? Cover)?.button { press(button) }
+    }
 }
 
 final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    var tap: CFMachPort?
-    var swallowMouseUp = false
-    let queue = DispatchQueue(label: "spaces")
+    let queue = DispatchQueue(label: "ego")
     var status: NSStatusItem!
     var pressed: (() -> Void)?
+    var hotKeys: [EventHotKeyRef] = []
+    var covers: [Cover] = []
+    var observer: AXObserver?
+    var observedPID: pid_t = 0
+    var pending = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.image = NSImage(systemSymbolName: "square.stack", accessibilityDescription: "Ego Keys")
         status.menu = NSMenu()
         status.menu?.delegate = self
-        AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        listenForHotKeys()
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification,
+                     NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification,
+                     NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
+                     NSWorkspace.activeSpaceDidChangeNotification] {
+            center.addObserver(self, selector: #selector(workspaceChanged(_:)), name: name, object: nil)
+        }
+        if !allowed(ask: true) { openSettings() }
         start()
     }
 
-    /// Waits until the user has allowed Accessibility, then starts listening.
+    /// Waits until the user has allowed control of ego lite, then starts.
     func start() {
-        guard AXIsProcessTrusted(), makeTap() else {
+        guard allowed() else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.start() }
             return
         }
+        update()
         print("ready"); fflush(stdout)
     }
 
-    func makeTap() -> Bool {
-        let types: [CGEventType] = [.keyDown, .leftMouseDown, .leftMouseUp]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-        tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                                eventsOfInterest: mask, callback: { _, type, event, me in
-            let helper = Unmanaged<Helper>.fromOpaque(me!).takeUnretainedValue()
-            return helper.handle(type, event) ? nil : Unmanaged.passUnretained(event)
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque())
-        guard let tap else { return false }
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
-        return true
+    @objc func workspaceChanged(_ n: Notification) {
+        let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        guard app == nil || app?.bundleIdentifier == egoID else { return }
+        // Another app is in front now: do not stay above its windows until the next refresh.
+        if n.name == NSWorkspace.didDeactivateApplicationNotification { covers.forEach { $0.orderOut(nil) } }
+        if allowed() { update() }
     }
 
-    /// Returns true when the event was used and must not reach ego.
-    func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
-        switch type {
-        case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            return false
-        case .keyDown:
-            let mods = event.flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift])
-            guard mods == .maskControl, let n = digitKeys[event.getIntegerValueField(.keyboardEventKeycode)],
-                  NSWorkspace.shared.frontmostApplication?.bundleIdentifier == egoID else { return false }
-            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { queue.async { goToSpace(n) } }
-            return true
-        case .leftMouseDown:
-            // Command, Option, Control or Shift + click keeps ego's own menu.
-            guard event.flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift]).isEmpty,
-                  let button = profileButton(at: event.location) else { return false }
-            swallowMouseUp = true
-            DispatchQueue.main.async { self.showProfiles(button) }
-            return true
-        case .leftMouseUp:
-            defer { swallowMouseUp = false }
-            return swallowMouseUp
-        default: return false
+    func update() {
+        setHotKeys(NSWorkspace.shared.frontmostApplication?.bundleIdentifier == egoID)
+        observe()
+        refresh()
+    }
+
+    // MARK: Shortcuts, active only while ego is the front app
+
+    func listenForHotKeys() {
+        var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, me in
+            var id = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                              MemoryLayout<EventHotKeyID>.size, nil, &id)
+            let helper = Unmanaged<Helper>.fromOpaque(me!).takeUnretainedValue()
+            let n = Int(id.id)
+            helper.queue.async { goToSpace(n); helper.refresh() }
+            return noErr
+        }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), nil)
+    }
+
+    func setHotKeys(_ on: Bool) {
+        if on == !hotKeys.isEmpty { return }
+        hotKeys.forEach { UnregisterEventHotKey($0) }
+        hotKeys = []
+        guard on else { return }
+        for (i, key) in digitKeys.enumerated() {
+            var ref: EventHotKeyRef?
+            let id = EventHotKeyID(signature: 0x45474F4B, id: UInt32(i + 1)) // "EGOK"
+            if RegisterEventHotKey(UInt32(key), UInt32(controlKey), id, GetApplicationEventTarget(), 0, &ref) == noErr, let ref { hotKeys.append(ref) }
+        }
+    }
+
+    // MARK: Keeping the covers on the profile buttons
+
+    /// Asks ego to report window changes, so nothing has to run on a timer.
+    func observe() {
+        guard let (app, ax) = ego() else { observer = nil; observedPID = 0; return }
+        guard app.processIdentifier != observedPID else { return }
+        var o: AXObserver?
+        guard AXObserverCreate(app.processIdentifier, { _, _, _, me in
+            Unmanaged<Helper>.fromOpaque(me!).takeUnretainedValue().refresh()
+        }, &o) == .success, let o else { return }
+        var ok = false
+        for name in [kAXWindowMovedNotification, kAXWindowResizedNotification, kAXWindowCreatedNotification,
+                     kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification, kAXUIElementDestroyedNotification,
+                     kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
+                     kAXFocusedUIElementChangedNotification, kAXTitleChangedNotification] {
+            if AXObserverAddNotification(o, ax, name as CFString, Unmanaged.passUnretained(self).toOpaque()) == .success { ok = true }
+        }
+        guard ok else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(o), .commonModes)
+        observer = o
+        observedPID = app.processIdentifier
+    }
+
+    /// Finds the profile buttons again shortly; many requests in a row become one.
+    func refresh(after delay: Double = 0.15) {
+        DispatchQueue.main.async {
+            if self.pending { return }
+            self.pending = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                self.pending = false
+                self.queue.async { self.findButtons() }
+            }
+        }
+    }
+
+    func findButtons() {
+        var found: [(button: AXUIElement, frame: CGRect, window: Int, focused: Bool)] = []
+        var overviewOpen = false
+        if let (app, ax) = ego() {
+            let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+            let onScreen: [(id: Int, frame: CGRect)] = list.compactMap { w in
+                guard w[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier, w[kCGWindowLayer as String] as? Int == 0,
+                      let id = w[kCGWindowNumber as String] as? Int, let b = w[kCGWindowBounds as String] as? NSDictionary,
+                      let r = CGRect(dictionaryRepresentation: b) else { return nil }
+                return (id, r)
+            }
+            let focused = element(attr(ax, "AXFocusedWindow"))
+            for window in attr(ax, "AXWindows") as? [AXUIElement] ?? [] {
+                let bounds = frame(window)
+                guard let match = onScreen.first(where: { $0.frame == bounds }) else { continue }
+                let parts = findAll(window) { !Set(classes($0)).isDisjoint(with: ["EgoBrowserAppMenuButton", "IslandThumbnailButton"]) }
+                if parts.contains(where: { classes($0).contains("IslandThumbnailButton") }) { overviewOpen = true; continue }
+                guard let button = parts.first else { continue }
+                let isFocused = focused.map { CFEqual(window, $0) } ?? false
+                found.append((button, frame(button), match.id, isFocused))
+                if app.isActive, isFocused { noteUsed(str(button, "AXTitle")) }
+            }
+        }
+        DispatchQueue.main.async { self.place(found) }
+        if overviewOpen { refresh(after: 0.7) }
+    }
+
+    func place(_ found: [(button: AXUIElement, frame: CGRect, window: Int, focused: Bool)]) {
+        let height = NSScreen.screens.first?.frame.maxY ?? 0
+        let active = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == egoID
+        while covers.count < found.count {
+            let cover = Cover()
+            cover.onClick = { [weak self] button in
+                // Let the click finish first; the list then runs its own event loop.
+                DispatchQueue.main.async { self?.showProfiles(button) }
+            }
+            covers.append(cover)
+        }
+        for (i, cover) in covers.enumerated() {
+            guard i < found.count else { cover.button = nil; cover.orderOut(nil); continue }
+            let f = found[i].frame
+            cover.button = found[i].button
+            cover.setFrame(NSRect(x: f.minX, y: height - f.maxY, width: f.width, height: f.height), display: true)
+            if active, found[i].focused {
+                // ego's window comes to the front on every click, so stay above it at a higher level.
+                cover.level = .floating
+                cover.orderFrontRegardless()
+            } else {
+                // Directly above ego's window, so windows in front of ego stay in front of this too.
+                cover.level = .normal
+                cover.order(.above, relativeTo: found[i].window)
+            }
         }
     }
 
@@ -186,12 +315,22 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let (app, ax) = ego() else { return }
         app.activate()
         let current = str(button, "AXTitle")
+        noteUsed(current)
         let menu = NSMenu()
         menu.autoenablesItems = false
-        for source in profileItems(ax) {
+        // The profiles come before the first separator. Last used first; never used ones keep ego's order.
+        let items = profileItems(ax)
+        let end = items.firstIndex { str($0, "AXTitle").isEmpty } ?? items.count
+        let recent = recentProfiles()
+        let sorted = items[..<end].enumerated().sorted { a, b in
+            let x = recent.firstIndex(of: str(a.element, "AXTitle")) ?? recent.count
+            let y = recent.firstIndex(of: str(b.element, "AXTitle")) ?? recent.count
+            return (x, a.offset) < (y, b.offset)
+        }.map(\.element)
+        for source in sorted + items[end...] {
             let title = str(source, "AXTitle")
             if title.isEmpty { menu.addItem(.separator()); continue }
-            let item = add(menu, title) { press(source) }
+            let item = add(menu, title) { if title != current { press(source) } }
             item.state = title == current ? .on : .off
         }
         menu.addItem(.separator())
@@ -216,9 +355,9 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // The helper's own menu bar icon.
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let ok = AXIsProcessTrusted()
-        menu.addItem(NSMenuItem(title: ok ? "Control+1 to 9: go to a Space" : "Waiting for Accessibility permission", action: nil, keyEquivalent: ""))
-        if !ok { menu.addItem(withTitle: "Open Accessibility settings", action: #selector(openSettings), keyEquivalent: "").target = self }
+        let ok = allowed()
+        menu.addItem(NSMenuItem(title: ok ? "Control+1 to 9: go to a Space" : "Not allowed to control ego lite yet", action: nil, keyEquivalent: ""))
+        if !ok { menu.addItem(withTitle: "Open the permission page", action: #selector(openSettings), keyEquivalent: "").target = self }
         menu.addItem(.separator())
         let login = menu.addItem(withTitle: "Start at login", action: #selector(toggleLogin), keyEquivalent: "")
         login.target = self
@@ -226,7 +365,7 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "Quit Ego Keys", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
     }
     @objc func openSettings() {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")!)
     }
     @objc func toggleLogin() {
         do {
