@@ -1,4 +1,5 @@
-// Ego Keys: a small menu bar helper for the ego lite browser (macOS).
+// Ego Keys: a small background helper for the ego lite browser (macOS).
+// It shows no icon. Open the app again while it runs to see its options.
 //   Control+1 … Control+9   go to that Space, in the order of the Space overview
 //   Click the profile name  show the list of profiles instead of the full menu
 // It only needs permission to control ego lite, not the whole Mac: the shortcuts are
@@ -143,9 +144,8 @@ final class CoverView: NSView {
     }
 }
 
-final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class Helper: NSObject, NSApplicationDelegate {
     let queue = DispatchQueue(label: "ego")
-    var status: NSStatusItem!
     var pressed: (() -> Void)?
     var hotKeys: [EventHotKeyRef] = []
     var covers: [Cover] = []
@@ -154,10 +154,6 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var pending = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        status.button?.image = NSImage(systemSymbolName: "square.stack", accessibilityDescription: "Ego Keys")
-        status.menu = NSMenu()
-        status.menu?.delegate = self
         listenForHotKeys()
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didDeactivateApplicationNotification,
@@ -352,25 +348,41 @@ final class Helper: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func choose(_ item: NSMenuItem) { pressed = item.representedObject as? () -> Void }
 
-    // The helper's own menu bar icon.
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        let ok = allowed()
-        menu.addItem(NSMenuItem(title: ok ? "Control+1 to 9: go to a Space" : "Not allowed to control ego lite yet", action: nil, keyEquivalent: ""))
-        if !ok { menu.addItem(withTitle: "Open the permission page", action: #selector(openSettings), keyEquivalent: "").target = self }
-        menu.addItem(.separator())
-        let login = menu.addItem(withTitle: "Start at login", action: #selector(toggleLogin), keyEquivalent: "")
-        login.target = self
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(withTitle: "Quit Ego Keys", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+    /// Opening the app while it already runs shows its options, because it has no icon of its own.
+    func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        app.activate(ignoringOtherApps: true)
+        guard app.modalWindow == nil else { return false }
+        showOptions()
+        // Hiding gives the keyboard back to the app used before; the covers must come back without taking it again.
+        app.hide(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { app.unhideWithoutActivation(); self.update() }
+        return false
     }
-    @objc func openSettings() {
+    func showOptions() {
+        let ok = allowed()
+        let alert = NSAlert()
+        alert.messageText = "Ego Keys is running"
+        alert.informativeText = ok ? "Control+1 to 9 goes to a Space. Click the profile name to change profile." : "It is not allowed to control ego lite yet."
+        alert.addButton(withTitle: "Done").keyEquivalent = "\r"
+        alert.addButton(withTitle: "Quit Ego Keys")
+        if !ok { alert.addButton(withTitle: "Open the permission page") }
+        let login = NSButton(checkboxWithTitle: "Start at login", target: self, action: #selector(toggleLogin(_:)))
+        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        alert.accessoryView = login
+        switch alert.runModal() {
+        case .alertSecondButtonReturn: NSApplication.shared.terminate(nil)
+        case .alertThirdButtonReturn: openSettings()
+        default: break
+        }
+    }
+    func openSettings() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")!)
     }
-    @objc func toggleLogin() {
+    @objc func toggleLogin(_ box: NSButton) {
         do {
-            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() } else { try SMAppService.mainApp.register() }
+            if box.state == .on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
         } catch { NSAlert(error: error).runModal() }
+        box.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 }
 

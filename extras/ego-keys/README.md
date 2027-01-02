@@ -1,6 +1,6 @@
 # Ego Keys
 
-A small, unofficial macOS menu bar helper for the ego lite browser. It is not made or supported by the ego lite team.
+A small, unofficial macOS background helper for the ego lite browser. It is not made or supported by the ego lite team.
 
 - **Control+1 to Control+9** goes to that Space, in the order of the Space overview.
 - **Clicking the profile name** in the toolbar shows the list of profiles, last used first. The last line opens ego's normal menu. Hold Command, Option or Shift while clicking to skip the list.
@@ -18,6 +18,10 @@ Then allow it to control ego lite:
 
 - **macOS 27.3 or later:** System Settings > Privacy & Security > System & App Protection Override. Click +, pick **Ego Keys**, choose **Choose Apps**, add **ego lite** and set it to **Always**. It does not need "Override System Protections".
 - **Earlier versions:** System Settings > Privacy & Security > Accessibility (called Device Control and Data Access in macOS 27.0 to 27.2).
+
+## Options
+
+It runs without an icon in the menu bar or the Dock. To start it at login or quit it, open **Ego Keys** again while it is running.
 
 ## How it works
 
